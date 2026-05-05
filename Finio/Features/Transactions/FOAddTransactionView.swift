@@ -5,12 +5,17 @@ struct FOAddTransactionView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.dismiss) private var dismiss
 
+    /// Pass an existing record to enter edit mode; nil = new record
+    var editingRecord: FOTransactionRecord? = nil
+
     @State private var amount: String = ""
     @State private var note: String = ""
     @State private var category: FOTransactionCategory = .food
     @State private var isIncome: Bool = false
     @State private var date: Date = Date()
     @State private var currency: FOCurrency = .cny
+
+    private var isEditing: Bool { editingRecord != nil }
 
     var body: some View {
         NavigationStack {
@@ -61,7 +66,7 @@ struct FOAddTransactionView: View {
             }
             .scrollContentBackground(.hidden)
             .background(Color.foBackground)
-            .navigationTitle("新增记录")
+            .navigationTitle(isEditing ? "编辑记录" : "新增记录")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -75,20 +80,41 @@ struct FOAddTransactionView: View {
                         .disabled(amount.isEmpty)
                 }
             }
+            .onAppear { prefill() }
         }
+    }
+
+    private func prefill() {
+        guard let r = editingRecord else { return }
+        amount   = r.amount.foFormatted()
+        note     = r.note ?? ""
+        category = r.category
+        isIncome = r.isIncome
+        date     = r.date
+        currency = FOCurrency(rawValue: r.currency) ?? .cny
     }
 
     private func save() {
         guard let value = Decimal(string: amount), value > 0 else { return }
-        let record = FOTransactionRecord(
-            amount: value,
-            currency: currency.rawValue,
-            category: category,
-            note: note.isEmpty ? nil : note,
-            date: date,
-            isIncome: isIncome
-        )
-        modelContext.insert(record)
+        if let r = editingRecord {
+            r.amount   = value
+            r.currency = currency.rawValue
+            r.category = category
+            r.note     = note.isEmpty ? nil : note
+            r.date     = date
+            r.isIncome = isIncome
+        } else {
+            let record = FOTransactionRecord(
+                amount: value,
+                currency: currency.rawValue,
+                category: category,
+                note: note.isEmpty ? nil : note,
+                date: date,
+                isIncome: isIncome
+            )
+            modelContext.insert(record)
+        }
         dismiss()
     }
 }
+

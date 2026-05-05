@@ -9,6 +9,7 @@ struct FOParsedTransaction: Identifiable {
     var category: FOTransactionCategory
     var note: String
     var date: Date
+    var time: String?       // "HH:mm" extracted from detail line (e.g. "16:21 | 北京世纪金源停车场")
     var currency: String
     var confidence: Double  // 0.0 ~ 1.0，解析可信度
 }
@@ -134,6 +135,10 @@ enum FOTransactionParser {
     }
 
     /// 按视觉相邻行切分独立块，每个块对应一条交易明细
+    ///
+    /// 微信账单结构：每笔交易左侧有一个小 ICON（minX < 0.10，1-2字符），
+    /// ICON 与同行的类别文字和金额处于同一视觉行。
+    /// 遇到 ICON 行时保存前一笔，并把 ICON 去掉后把剩余内容放入新块。
     private static func splitIntoBlocks(rows: [FOOCRRow]) -> [FOOCRBlock] {
         var blocks: [FOOCRBlock] = []
         var current: [FOOCRRow] = []
@@ -143,6 +148,7 @@ enum FOTransactionParser {
             let text = row.text
             guard !text.isEmpty else { continue }
 
+            // Section date headers (e.g. "5月4日 昨天")
             if let sectionDate = extractSectionDate(from: text) {
                 if !current.isEmpty {
                     blocks.append(FOOCRBlock(rows: current, sectionDate: currentSectionDate))
@@ -152,6 +158,7 @@ enum FOTransactionParser {
                 continue
             }
 
+            // Skip pure UI chrome / summary lines
             if isLikelySummaryLine(text) {
                 if !current.isEmpty {
                     blocks.append(FOOCRBlock(rows: current, sectionDate: currentSectionDate))
@@ -160,36 +167,54 @@ enum FOTransactionParser {
                 continue
             }
 
-            if isSingleRowTransactionRow(row) {
+            // ICON row = leftmost token minX < 0.10 and ≤3 chars.
+            // The ICON is on the same visual row as the category label and amount
+            // (e.g. ["用", "交通", "-25.50"]).  We start a new transaction block here,
+            // but keep the non-icon tokens so the category and amount are preserved.
+            if isIconRow(row) {
                 if !current.isEmpty {
                     blocks.append(FOOCRBlock(rows: current, sectionDate: currentSectionDate))
                     current = []
                 }
-                blocks.append(FOOCRBlock(rows: [row], sectionDate: currentSectionDate))
+                // Strip just the icon token; keep category + amount tokens
+                let stripped = stripIconToken(from: row)
+                if !stripped.lines.isEmpty && !isLikelySummaryLine(stripped.text) {
+                    current.append(stripped)
+                }
                 continue
             }
 
-            if startsNewTransaction(row, after: current) {
-                blocks.append(FOOCRBlock(rows: current, sectionDate: currentSectionDate))
-                current = [row]
+            if current.isEmpty {
+                current.append(row)
                 continue
             }
 
-            if isPrimaryTransactionRow(row) && !current.isEmpty {
+            // Large vertical gap → new block
+            if let previous = current.last, isFarApart(row, from: previous) {
                 blocks.append(FOOCRBlock(rows: current, sectionDate: currentSectionDate))
                 current = [row]
             } else {
-                if let previous = current.last, isFarApart(row, from: previous) {
-                    blocks.append(FOOCRBlock(rows: current, sectionDate: currentSectionDate))
-                    current = [row]
-                } else {
-                    current.append(row)
-                }
+                current.append(row)
             }
         }
 
         if !current.isEmpty { blocks.append(FOOCRBlock(rows: current, sectionDate: currentSectionDate)) }
         return blocks.filter { !$0.rows.isEmpty }
+    }
+
+    /// 判断是否是左侧 ICON 行（微信账单分类图标的 OCR 残影）
+    private static func isIconRow(_ row: FOOCRRow) -> Bool {
+        guard let leftmost = row.lines.min(by: { $0.minX < $1.minX }) else { return false }
+        let text = leftmost.trimmedText
+        return leftmost.minX < 0.10 && text.count <= 3 && !containsAmount(text)
+    }
+
+    /// 去掉 ICON token，保留同行的类别文字和金额
+    private static func stripIconToken(from row: FOOCRRow) -> FOOCRRow {
+        let kept = row.lines.filter { line in
+            !(line.minX < 0.10 && line.trimmedText.count <= 3 && !containsAmount(line.trimmedText))
+        }
+        return FOOCRRow(lines: kept)
     }
 
     // MARK: - Block Parsing
@@ -205,6 +230,7 @@ enum FOTransactionParser {
         let category = detectCategory(text: text)
         let date = extractDate(from: text) ?? block.sectionDate ?? Date()
         let note = extractNote(block: filteredBlock, amount: amount)
+        let time = extractTime(block: filteredBlock)
         let currency = text.contains("$") || text.contains("USD") ? "USD" : "CNY"
         let confidence = computeConfidence(text: text, amount: amount, date: containsExplicitDate(text) || block.sectionDate != nil)
 
@@ -214,6 +240,7 @@ enum FOTransactionParser {
             category: category,
             note: note,
             date: date,
+            time: time,
             currency: currency,
             confidence: confidence
         )
@@ -353,6 +380,16 @@ enum FOTransactionParser {
             return true
         }
 
+        // Section day summary sub-rows: "出 328.56" / "入 0.00" / "124.50" alone
+        if matches(#"^[出入]\s*\d+(?:[.,]\d{1,2})?$"#, in: trimmed) {
+            return true
+        }
+
+        // Bare amount-only row with no merchant/category context (section total)
+        if matches(#"^\d{1,6}(?:[.,]\d{1,2})?$"#, in: trimmed) {
+            return true
+        }
+
         if lower == "wechat pay" || lower == "alipay" {
             return true
         }
@@ -377,21 +414,21 @@ enum FOTransactionParser {
             return true
         }
 
-        let merchantLine = block.first { row in
-            isMerchantLikeLine(row.leftText.isEmpty ? row.text : row.leftText, amount: amount)
-        }
-        let detailLine = block.first { row in
-            isDetailLikeLine(row.text)
-        }
         let meaningfulLines = block.filter { !$0.text.isEmpty }
 
-        guard merchantLine != nil else { return false }
-        guard detailLine != nil || meaningfulLines.count >= 3 else { return false }
+        // Must have an amount somewhere in the block
+        guard meaningfulLines.contains(where: { containsAmount($0.text) }) else { return false }
+
+        // Must have at least one non-amount line that looks like a label/merchant/category
+        let hasLabel = meaningfulLines.contains { row in
+            let t = row.leftText.isEmpty ? row.text : row.leftText
+            return !containsAmount(t) && !t.isEmpty
+        }
+        guard hasLabel else { return false }
+
 
         let merged = meaningfulLines.map(\.text).joined(separator: " ")
         guard !matches(#"^(总支出|总收入|收入汇总|支出汇总).*$"#, in: merged) else { return false }
-
-        guard meaningfulLines.contains(where: { containsAmount($0.text) }) else { return false }
 
         return true
     }
@@ -521,9 +558,31 @@ enum FOTransactionParser {
 
     // MARK: - Note Extraction
 
+    private static let timeMerchantRegex = try! NSRegularExpression(pattern: #"^(\d{1,2}:\d{2})\s*[|｜]\s*(.+)$"#)
+
+    /// Parses "HH:mm | merchant" style detail lines. Returns (time, merchant) or nil.
+    static func splitTimeAndMerchant(from text: String) -> (time: String, merchant: String)? {
+        let nsRange = NSRange(text.startIndex..., in: text)
+        guard let m = timeMerchantRegex.firstMatch(in: text, range: nsRange),
+              m.numberOfRanges >= 3,
+              let r1 = Range(m.range(at: 1), in: text),
+              let r2 = Range(m.range(at: 2), in: text) else { return nil }
+        let merchant = String(text[r2]).trimmingCharacters(in: .whitespaces)
+        guard !merchant.isEmpty else { return nil }
+        return (String(text[r1]), merchant)
+    }
+
     private static func extractNote(block: [FOOCRRow], amount: Decimal) -> String {
-        // 找第一行不以金额开头、不是日期、有实际语义的文本作为备注
         let amountStr = amount.foFormatted()
+
+        // Priority 1: merchant name from "HH:mm | merchant" detail lines
+        for row in block {
+            if let (_, merchant) = splitTimeAndMerchant(from: row.text), merchant.count >= 2 {
+                return String(merchant.prefix(50))
+            }
+        }
+
+        // Priority 2: first semantic row without time
         for row in block {
             let trimmed = (row.leftText.isEmpty ? row.text : row.leftText).trimmingCharacters(in: .whitespaces)
             guard trimmed.count >= 2 else { continue }
@@ -534,6 +593,13 @@ enum FOTransactionParser {
             return String(trimmed.prefix(30))
         }
         return ""
+    }
+
+    private static func extractTime(block: [FOOCRRow]) -> String? {
+        for row in block {
+            if let (t, _) = splitTimeAndMerchant(from: row.text) { return t }
+        }
+        return nil
     }
 
     // MARK: - Confidence

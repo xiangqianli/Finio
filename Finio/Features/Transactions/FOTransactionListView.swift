@@ -2,9 +2,11 @@ import SwiftUI
 import SwiftData
 
 struct FOTransactionListView: View {
+    @Environment(\.modelContext) private var modelContext
     @Query(sort: \FOTransactionRecord.date, order: .reverse) private var records: [FOTransactionRecord]
     @State private var showAdd = false
     @State private var showSmartImport = false
+    @State private var editingRecord: FOTransactionRecord? = nil
 
     var body: some View {
         NavigationStack {
@@ -16,10 +18,29 @@ struct FOTransactionListView: View {
                         subtitle: "点击右下角 + 手动记录，或用截图智能导入"
                     )
                 } else {
-                    List(records) { record in
-                        FOTransactionRow(record: record)
-                            .listRowBackground(Color.foCard)
-                            .listRowSeparatorTint(Color.foBorder)
+                    List {
+                        ForEach(records) { record in
+                            FOTransactionRow(record: record)
+                                .listRowBackground(Color.foCard)
+                                .listRowSeparatorTint(Color.foBorder)
+                                .contentShape(Rectangle())
+                                .onTapGesture { editingRecord = record }
+                                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                    Button(role: .destructive) {
+                                        modelContext.delete(record)
+                                    } label: {
+                                        Label("删除", systemImage: "trash")
+                                    }
+                                }
+                                .swipeActions(edge: .leading) {
+                                    Button {
+                                        editingRecord = record
+                                    } label: {
+                                        Label("编辑", systemImage: "pencil")
+                                    }
+                                    .tint(Color.foAccentDark)
+                                }
+                        }
                     }
                     .listStyle(.plain)
                     .background(Color.foBackground)
@@ -29,6 +50,9 @@ struct FOTransactionListView: View {
             .navigationBarTitleDisplayMode(.large)
             .sheet(isPresented: $showAdd) {
                 FOAddTransactionView()
+            }
+            .sheet(item: $editingRecord) { record in
+                FOAddTransactionView(editingRecord: record)
             }
             .sheet(isPresented: $showSmartImport) {
                 FOSmartImportView()

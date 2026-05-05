@@ -2,6 +2,9 @@ import Vision
 import Foundation
 import CoreGraphics
 import ImageIO
+import os.log
+
+private let ocrLog = Logger(subsystem: "com.finio", category: "OCR")
 
 struct FOOCRTextLine: Equatable {
     let text: String
@@ -47,22 +50,40 @@ actor FOOCRService {
     }
 
     private func performOCR(on cgImage: CGImage) async throws -> [FOOCRTextLine] {
-        try await withCheckedThrowingContinuation { continuation in
+        ocrLog.info("[OCR] image size: \(cgImage.width)x\(cgImage.height)px, colorSpace: \(cgImage.colorSpace.debugDescription)")
+        return try await withCheckedThrowingContinuation { continuation in
             let request = VNRecognizeTextRequest { request, error in
-                if let error { continuation.resume(throwing: error); return }
-                let lines = (request.results as? [VNRecognizedTextObservation] ?? [])
-                    .compactMap { obs -> FOOCRTextLine? in
-                        guard let candidate = obs.topCandidates(1).first else { return nil }
-                        return FOOCRTextLine(text: candidate.string, boundingBox: obs.boundingBox)
-                    }
+                if let error {
+                    ocrLog.error("[OCR] VNRecognizeTextRequest error: \(error.localizedDescription)")
+                    continuation.resume(throwing: error); return
+                }
+                let observations = request.results as? [VNRecognizedTextObservation] ?? []
+                ocrLog.info("[OCR] raw observations: \(observations.count)")
+                let lines = observations.compactMap { obs -> FOOCRTextLine? in
+                    guard let candidate = obs.topCandidates(1).first else { return nil }
+                    let line = FOOCRTextLine(text: candidate.string, boundingBox: obs.boundingBox)
+                    ocrLog.debug("[OCR] line conf=\(String(format: "%.2f", candidate.confidence)) bbox=\(obs.boundingBox.debugDescription) text='\(candidate.string)'")
+                    return line
+                }
+                ocrLog.info("[OCR] total lines returned: \(lines.count)")
                 continuation.resume(returning: lines)
             }
             request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
             request.recognitionLevel = .accurate
-            request.usesLanguageCorrection = true
-            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-            do { try handler.perform([request]) }
-            catch { continuation.resume(throwing: error) }
+            request.usesLanguageCorrection = false
+            request.minimumTextHeight = 0.01
+            ocrLog.info("[OCR] starting VN request: langs=\(request.recognitionLanguages) minH=\(request.minimumTextHeight) langCorrection=\(request.usesLanguageCorrection)")
+
+            // Run the blocking Vision call off the cooperative thread pool to avoid
+            // blocking Swift concurrency threads and causing gesture gate timeouts.
+            DispatchQueue.global(qos: .userInitiated).async {
+                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+                do { try handler.perform([request]) }
+                catch {
+                    ocrLog.error("[OCR] handler.perform error: \(error.localizedDescription)")
+                    continuation.resume(throwing: error)
+                }
+            }
         }
     }
 }
