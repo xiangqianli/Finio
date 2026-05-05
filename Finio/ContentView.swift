@@ -1,80 +1,58 @@
-//
-//  ContentView.swift
-//  Finio
-//
-//  Created by 狄弘辉 on 2026/5/3.
-//
-
 import SwiftUI
 import SwiftData
 
 struct ContentView: View {
-    @Environment(\.modelContext) private var modelContext
-    @Query private var items: [Item]
+    @AppStorage("fo_selected_tab") private var selectedTab: Int = 0
 
     var body: some View {
-        NavigationViewWrapper {
-            List {
-                ForEach(items) { item in
-                    NavigationLink {
-                        Text("Item at \(item.timestamp, format: Date.FormatStyle(date: .numeric, time: .standard))")
-                    } label: {
-                        Text(item.timestamp, format: Date.FormatStyle(date: .numeric, time: .standard))
-                    }
+        TabView(selection: $selectedTab) {
+            FODashboardView()
+                .tabItem {
+                    Label("概览", systemImage: "house.fill")
                 }
-                .onDelete(perform: deleteItems)
-            }
-#if os(macOS)
-            .navigationSplitViewColumnWidth(min: 180, ideal: 200)
-#endif
-            .toolbar {
-#if os(iOS)
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    EditButton()
+                .tag(0)
+
+            FOTransactionListView()
+                .tabItem {
+                    Label("消费", systemImage: "creditcard.fill")
                 }
-#endif
-                ToolbarItem {
-                    Button(action: addItem) {
-                        Label("Add Item", systemImage: "plus")
-                    }
+                .tag(1)
+
+            FOInvestmentListView()
+                .tabItem {
+                    Label("投资", systemImage: "chart.line.uptrend.xyaxis")
                 }
-            }
-        }
-    }
+                .tag(2)
 
-    private func addItem() {
-        withAnimation {
-            let newItem = Item(timestamp: Date())
-            modelContext.insert(newItem)
-        }
-    }
+            FOMarketView()
+                .tabItem {
+                    Label("行情", systemImage: "chart.bar.fill")
+                }
+                .tag(3)
 
-    private func deleteItems(offsets: IndexSet) {
-        withAnimation {
-            for index in offsets {
-                modelContext.delete(items[index])
-            }
-        }
-    }
-}
+            FOAIInsightView()
+                .tabItem {
+                    Label("AI", systemImage: "sparkles")
+                }
+                .tag(4)
 
-fileprivate struct NavigationViewWrapper<Content: View>: View {
-    let content: () -> Content
-
-    var body: some View {
-#if os(macOS)
-        NavigationSplitView {
-            content()
-        } detail: {
-            Text("Select an item")
+            FOSettingsView()
+                .tabItem {
+                    Label("设置", systemImage: "gearshape.fill")
+                }
+                .tag(5)
         }
-#else
-        content()
-#endif
+        .tint(Color.foPrimary)
     }
 }
 
 #Preview {
     ContentView()
-        .modelContainer(for: Item.self, inMemory: true)
+        .modelContainer(for: [
+            FOTransactionRecord.self,
+            FOInvestmentRecord.self,
+            FOWatchlistItem.self,
+            FOMarketSnapshot.self
+        ], inMemory: true)
 }
+

@@ -12,10 +12,12 @@ import SwiftData
 struct FinioApp: App {
     var sharedModelContainer: ModelContainer = {
         let schema = Schema([
-            Item.self,
+            FOTransactionRecord.self,
+            FOInvestmentRecord.self,
+            FOWatchlistItem.self,
+            FOMarketSnapshot.self
         ])
         let modelConfiguration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
-
         do {
             return try ModelContainer(for: schema, configurations: [modelConfiguration])
         } catch {
